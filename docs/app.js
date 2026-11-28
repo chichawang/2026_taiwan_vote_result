@@ -153,6 +153,7 @@ const state = {
   mayorGranularity: 'county',
   councilorGranularity: 'county',
   fillNonElectingWithMayor: false,
+  showDistrictLabels: true,
   showStations: false,
   autoRefresh: false,
   countyCode: '',
@@ -187,6 +188,7 @@ let tileLayer = null;
 let choroplethLayer = null;
 let villageOverlayLayer = null;
 let villageDotsLayer = null;
+let districtLabelLayer = null;
 let stationLayer = null;
 let highlightLayer = null;
 let choroplethRenderer = null;
@@ -380,6 +382,92 @@ function polyStyle(party, pct, status, isSelected) {
   };
 }
 
+function updateDistrictLabelCollisions() {
+  if (!map || !districtLabelLayer) return;
+  const markers = [];
+  districtLabelLayer.eachLayer(m => markers.push(m));
+  if (!markers.length) return;
+  markers.sort((a, b) => (b._distTotal || 0) - (a._distTotal || 0));
+  const placed = [];
+  const halfW = 44;
+  const halfH = 16;
+  for (const m of markers) {
+    const el = m.getElement();
+    if (!el) continue;
+    const pt = map.latLngToContainerPoint(m.getLatLng());
+    const box = [pt.x - halfW, pt.y - halfH, pt.x + halfW, pt.y + halfH];
+    const overlaps = placed.some(p => !(box[2] < p[0] || box[0] > p[2] || box[3] < p[1] || box[1] > p[3]));
+    el.style.display = overlaps ? 'none' : '';
+    if (!overlaps) placed.push(box);
+  }
+}
+
+function getFeatureLabelPoint(feature) {
+  const geom = feature?.geometry;
+  if (!geom) return null;
+  const rings = geom.type === 'Polygon'
+    ? [geom.coordinates[0]]
+    : (geom.type === 'MultiPolygon' ? geom.coordinates.map(p => p[0]) : []);
+  let best = null;
+  let bestArea = -1;
+  for (const ring of rings) {
+    if (!ring?.length) continue;
+    let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
+    for (const [lng, lat] of ring) {
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+    const area = (maxLat - minLat) * (maxLng - minLng);
+    if (area > bestArea) {
+      bestArea = area;
+      best = [(minLat + maxLat) / 2, (minLng + maxLng) / 2];
+    }
+  }
+  return best;
+}
+
+function fmtCompactVotes(n) {
+  const v = Number(n || 0);
+  if (v >= 10000) return `${(v / 10000).toFixed(1).replace(/\.0$/, '')}萬`;
+  return fmtNum(v);
+}
+
+function getCountyMayorTotalVotes(cc) {
+  const m = summary?.mayor?.[cc];
+  if (!m) return 0;
+  const tv = sumVotes(m.cands);
+  if (tv > 0) return tv;
+  let sum = 0;
+  for (const d of Object.values(m.districts || {})) sum += sumVotes(d.cands);
+  return sum;
+}
+
+async function selectMayorCountyWithDrilldown(cc) {
+  if (!cc) return backToAllCountiesMayor();
+  setCountySelection(cc, '');
+  state.mayorGranularity = 'district';
+  renderSubraceControls();
+  await refreshAll();
+  zoomToCounty(cc);
+  await openDetailMayorCounty(cc, false);
+}
+
+function backToAllCountiesMayor() {
+  setCountySelection('', '');
+  state.mayorGranularity = 'county';
+  if (state.activeDetail?.type === 'mayorCounty' || state.activeDetail?.type === 'mayorDistrict') {
+    $('#detail').hidden = true;
+    $('#app').classList.remove('detail-open');
+    state.activeDetail = null;
+    state.activeKey = null;
+  }
+  renderSubraceControls();
+  refreshAll();
+  map?.setView([23.75, 120.75], 7);
+}
+
 function computeFeatureBbox(feature) {
   let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
   const walk = coords => {
@@ -433,6 +521,9 @@ function initMap() {
   const bPane = map.createPane('boundaryPane');
   bPane.style.zIndex = 350;
   bPane.style.pointerEvents = 'none';
+  const lblPane = map.createPane('labelPane');
+  lblPane.style.zIndex = 470;
+  lblPane.style.pointerEvents = 'none';
   const hlPane = map.createPane('highlightPane');
   hlPane.style.zIndex = 480;
   hlPane.style.pointerEvents = 'none';
@@ -448,6 +539,7 @@ function initMap() {
   choroplethLayer = L.layerGroup().addTo(map);
   villageOverlayLayer = L.layerGroup().addTo(map);
   villageDotsLayer = L.layerGroup().addTo(map);
+  districtLabelLayer = L.layerGroup().addTo(map);
   stationLayer = L.layerGroup().addTo(map);
   highlightLayer = L.layerGroup().addTo(map);
 
@@ -458,6 +550,10 @@ function initMap() {
 
   let moveTimer;
   const onMapMove = () => {
+    $('#map')?.classList.toggle('hide-dist-labels', map.getZoom() < 9);
+    if (state.tier === 'tier1' && state.race === 'mayor' && state.mayorGranularity === 'district' && state.countyCode) {
+      updateDistrictLabelCollisions();
+    }
     if (state.tier === 'tier3') {
       clearTimeout(moveTimer);
       moveTimer = setTimeout(() => renderTier3Map(), 160);
@@ -617,11 +713,19 @@ function renderSubraceControls() {
   });
 
   if (state.tier === 'tier1' && state.race === 'mayor') {
+    const showLabelOpt = state.mayorGranularity === 'district' && Boolean(state.countyCode);
     optsWrap.innerHTML = `
       <div class="gran-group" role="group" aria-label="縣市長版圖粒度">
         <button type="button" class="gran-btn" data-gran="county" aria-pressed="${state.mayorGranularity === 'county'}">縣市面量</button>
         <button type="button" class="gran-btn" data-gran="district" aria-pressed="${state.mayorGranularity === 'district'}">鄉鎮細分</button>
       </div>
+      ${showLabelOpt ? `
+        <label class="inline-check">
+          <input type="checkbox" id="opt-dist-labels" ${state.showDistrictLabels ? 'checked' : ''}>
+          <span>區票數標籤</span>
+        </label>
+        <button type="button" id="btn-back-counties" class="mini-back-btn">← 全臺</button>
+      ` : ''}
     `;
     optsWrap.querySelectorAll('.gran-btn').forEach(b => {
       b.onclick = () => {
@@ -630,6 +734,15 @@ function renderSubraceControls() {
         refreshAll();
       };
     });
+    if ($('#opt-dist-labels')) {
+      $('#opt-dist-labels').onchange = e => {
+        state.showDistrictLabels = e.target.checked;
+        renderTier1MayorMap(renderGeneration);
+      };
+    }
+    if ($('#btn-back-counties')) {
+      $('#btn-back-counties').onclick = () => backToAllCountiesMayor();
+    }
   } else if (state.tier === 'tier1' && state.race === 'councilor') {
     optsWrap.innerHTML = `
       <div class="gran-group" role="group" aria-label="議員視覺化粒度">
@@ -784,6 +897,7 @@ async function refreshAll() {
   lastTier3Key = '';
   highlightLayer?.clearLayers();
   villageOverlayLayer?.clearLayers();
+  districtLabelLayer?.clearLayers();
   if (state.tier !== 'tier3') villageDotsLayer?.clearLayers();
 
   const q = state.search.trim().replaceAll('台', '臺');
@@ -824,18 +938,22 @@ async function refreshAll() {
           status: info.status,
           party: info.party,
           lead: info.lead,
-          onClick: () => openDetailMayorCounty(cc, true)
+          onClick: () => selectMayorCountyWithDrilldown(cc)
         });
       }
       renderSummaryStrip(sentSum, totalSum, summaryCounts, '領先縣市');
     } else {
+      let selectedCountyTotal = ccFilter ? getCountyMayorTotalVotes(ccFilter) : 0;
       for (const cMeta of manifest.counties) {
         const cc = cMeta.code;
         const m = summary.mayor[cc];
         if (!m) continue;
+        const countyTotal = getCountyMayorTotalVotes(cc);
         for (const [dc, dObj] of Object.entries(m.districts || {})) {
-          sentSum += dObj.sent;
-          totalSum += dObj.total;
+          if (!ccFilter || cc === ccFilter) {
+            sentSum += dObj.sent;
+            totalSum += dObj.total;
+          }
           const info = getLeadInfo(dObj);
           if (info.party) {
             partiesPresent.add(info.party);
@@ -847,6 +965,8 @@ async function refreshAll() {
           if (dcFilter && dc !== dcFilter) continue;
           if (pFilter === '__UNCOUNTED__' && info.status !== 'uncounted') continue;
           if (pFilter && pFilter !== '__UNCOUNTED__' && info.party !== pFilter) continue;
+          const distTotal = sumVotes(dObj.cands);
+          const sharePct = countyTotal > 0 ? (distTotal / countyTotal) * 100 : 0;
           const haystack = [cMeta.name, dObj.name, ...(dObj.cands || []).map(x => `${x.name} ${x.party}`)].join(' ').replaceAll('台', '臺');
           if (q && !haystack.includes(q)) continue;
           built.push({
@@ -854,8 +974,10 @@ async function refreshAll() {
             kind: 'mayorDistrict',
             cc,
             dc,
+            distTotal,
+            sharePct,
             title: `${cMeta.name} ${dObj.name}`,
-            meta: `縣市長分區得票 · ${dObj.sent}/${dObj.total} 所`,
+            meta: `本區 ${fmtNum(distTotal)} 票 (${sharePct.toFixed(1)}%) · ${dObj.sent}/${dObj.total} 所`,
             status: info.status,
             party: info.party,
             lead: info.lead,
@@ -863,7 +985,16 @@ async function refreshAll() {
           });
         }
       }
-      renderSummaryStrip(sentSum, totalSum, summaryCounts, '領先鄉鎮區');
+      if (ccFilter) {
+        built.sort((a, b) => (b.distTotal - a.distTotal) || a.dc.localeCompare(b.dc));
+      }
+      renderSummaryStrip(
+        sentSum,
+        totalSum,
+        summaryCounts,
+        '領先鄉鎮區',
+        ccFilter ? `總有效票 ${fmtNum(selectedCountyTotal)} 票` : ''
+      );
     }
     populatePartyFilter(partiesPresent);
     updateLegend(partiesPresent, {});
@@ -1185,6 +1316,10 @@ function renderMore() {
       `
       : `<p>${esc(item.status === 'nonelect' ? '該區未設民選區長' : '尚無投票所回報票數')}</p>`;
 
+    const shareBarHtml = item.sharePct > 0
+      ? `<div class="dist-share-bar"><div class="dist-share-fill" style="width:${Math.min(100, Math.max(2, item.sharePct * 2.5)).toFixed(1)}%;background:${partyColor(item.party || item.lead?.party)}"></div></div>`
+      : '';
+
     b.innerHTML = `
       <div class="result-top">
         <span class="result-meta">${esc(item.meta)}</span>
@@ -1192,6 +1327,7 @@ function renderMore() {
       </div>
       <strong>${formatTxt(item.title)}</strong>
       ${leadHtml}
+      ${shareBarHtml}
     `;
     b.onclick = item.onClick;
     frag.appendChild(b);
@@ -1205,6 +1341,7 @@ function renderMore() {
 function renderTier1MayorMap(gen) {
   if (gen !== undefined && gen !== renderGeneration) return;
   choroplethLayer.clearLayers();
+  districtLabelLayer?.clearLayers();
 
   if (state.mayorGranularity === 'county') {
     L.geoJSON(geoCounties, {
@@ -1232,10 +1369,10 @@ function renderTier1MayorMap(gen) {
           ? '尚未開出'
           : `${info.lead.name} (${partyShort(info.party)}) · ${fmtNum(info.lead.votes)} 票 (${info.lead.pct}%)`;
         layer.bindTooltip(
-          `<strong>${esc(f.properties.COUNTYNAME)}</strong><br>${esc(leadText)}<br><small>進度：${m?.sent ?? 0}/${m?.total ?? 0} 所</small>`,
+          `<strong>${esc(f.properties.COUNTYNAME)}</strong><br>${esc(leadText)}<br><small>進度：${m?.sent ?? 0}/${m?.total ?? 0} 所 · 點擊細分各鄉鎮區</small>`,
           { sticky: true, direction: 'top' }
         );
-        layer.on('click', () => openDetailMayorCounty(cc, false));
+        layer.on('click', () => selectMayorCountyWithDrilldown(cc));
       }
     }).addTo(choroplethLayer);
   } else {
@@ -1267,16 +1404,47 @@ function renderTier1MayorMap(gen) {
         const dc = tc.slice(5, 8);
         const dObj = summary.mayor[cc]?.districts?.[dc];
         const info = getLeadInfo(dObj);
+        const countyTotal = getCountyMayorTotalVotes(cc);
+        const distTotal = sumVotes(dObj?.cands);
+        const shareStr = countyTotal > 0 ? `${((distTotal / countyTotal) * 100).toFixed(1)}%` : '—';
         const leadText = info.status === 'uncounted'
           ? '尚未開出'
-          : `${info.lead.name} (${partyShort(info.party)}) · ${info.lead.pct}%`;
+          : `${info.lead.name} (${partyShort(info.party)}) · ${fmtNum(info.lead.votes)} 票 (${info.lead.pct}%)`;
+        const runnerText = info.runnerUp && info.status !== 'uncounted'
+          ? `<br><small>次高：${esc(info.runnerUp.name)} (${esc(partyShort(info.runnerUp.party))}) ${fmtNum(info.runnerUp.votes)} 票 (${info.runnerUp.pct}%)</small>`
+          : '';
         layer.bindTooltip(
-          `<strong>${esc(countyNameByCode.get(cc) || f.properties.COUNTYNAME)} ${esc(f.properties.TOWNNAME)}</strong><br>${esc(leadText)}<br><small>進度：${dObj?.sent ?? 0}/${dObj?.total ?? 0} 所</small>`,
+          `<strong>${esc(countyNameByCode.get(cc) || f.properties.COUNTYNAME)} ${esc(f.properties.TOWNNAME)}</strong><br>` +
+          `本區總票：${fmtNum(distTotal)} 票（佔全縣市 ${shareStr}）<br>` +
+          `${esc(leadText)}${runnerText}<br>` +
+          `<small>進度：${dObj?.sent ?? 0}/${dObj?.total ?? 0} 所</small>`,
           { sticky: true, direction: 'top' }
         );
         layer.on('click', () => openDetailMayorDistrict(cc, dc, false));
+
+        if (state.countyCode && state.showDistrictLabels) {
+          const pt = getFeatureLabelPoint(f);
+          if (pt) {
+            const borderCol = info.status === 'uncounted' ? '#64748B' : partyColor(info.party);
+            const subTxt = info.status === 'uncounted'
+              ? '尚未開出'
+              : `${fmtCompactVotes(distTotal)} · ${shareStr}`;
+            const mkr = L.marker(pt, {
+              pane: 'labelPane',
+              interactive: false,
+              icon: L.divIcon({
+                className: 'dist-map-label-wrap',
+                iconSize: [0, 0],
+                html: `<div class="dist-map-label" style="border-left-color:${borderCol}"><strong>${esc(f.properties.TOWNNAME)}</strong><span>${esc(subTxt)}</span></div>`
+              })
+            });
+            mkr._distTotal = distTotal;
+            mkr.addTo(districtLabelLayer);
+          }
+        }
       }
     }).addTo(choroplethLayer);
+    updateDistrictLabelCollisions();
   }
   enforceCanvasDrawOrder();
 }
@@ -1704,7 +1872,7 @@ async function renderTier3Map(gen, force = false) {
 }
 
 // ---------- Detail Drawer Renderers ----------
-function renderVoteBarsHtml(cands, seats, sent, bulletinUrl, cdataUrl) {
+function renderVoteBarsHtml(cands, seats, sent, contribByNo = null) {
   const ranked = sortCands(cands);
   const tv = sumVotes(ranked);
   const maxVotes = Math.max(1, ranked[0]?.votes || 1);
@@ -1718,6 +1886,10 @@ function renderVoteBarsHtml(cands, seats, sent, bulletinUrl, cdataUrl) {
     const badge = c.elected
       ? '<span class="elected-badge">當選</span>'
       : (isTop ? `<span class="leading-badge">${seats === 1 ? '領先' : '領先入榜'}</span>` : '');
+    const contribPct = contribByNo?.get(c.no);
+    const contribHtml = contribPct !== undefined && hasAny
+      ? `<div class="cand-contrib">貢獻該候選人全縣市 ${contribPct.toFixed(1)}%</div>`
+      : '';
     return `
       <div class="vote-row ${isTop ? 'is-leading' : ''}">
         <div class="vote-row-top">
@@ -1730,6 +1902,7 @@ function renderVoteBarsHtml(cands, seats, sent, bulletinUrl, cdataUrl) {
           <div class="vote-nums">
             <strong>${fmtNum(c.votes)} 票</strong>
             <span>${Number(c.pct || 0).toFixed(2)}%</span>
+            ${contribHtml}
           </div>
         </div>
         <div class="vote-bar-track">
@@ -1790,22 +1963,37 @@ async function openDetailMayorCounty(cc, panMap) {
   const bulletinUrl = cdata?.C1?.bulletinUrl || '';
   const pctDone = m.total ? ((m.sent / m.total) * 100).toFixed(1) : '0.0';
 
+  const countyTotalVotes = getCountyMayorTotalVotes(cc);
+
   const actions = `
+    <button type="button" class="btn-outline" id="btn-back-all-counties">← 全臺 22 縣市</button>
     <button type="button" class="btn-gblue" id="jump-councilor">查看${esc(cname)}議員 ↗</button>
-    <button type="button" class="btn-outline" id="jump-towns">看各鄉鎮得票</button>
     ${bulletinUrl ? `<a class="btn-outline" href="${bulletinUrl}" target="_blank" rel="noopener">選舉公報 PDF ↗</a>` : ''}
   `;
 
-  const distRows = Object.entries(m.districts || {}).map(([dc, dObj]) => {
+  const distEntries = Object.entries(m.districts || {}).map(([dc, dObj]) => {
+    const distTotal = sumVotes(dObj.cands);
+    const sharePct = countyTotalVotes > 0 ? (distTotal / countyTotalVotes) * 100 : 0;
+    return { dc, dObj, distTotal, sharePct };
+  }).sort((a, b) => (b.distTotal - a.distTotal) || a.dc.localeCompare(b.dc));
+
+  const maxShare = Math.max(1, distEntries[0]?.sharePct || 1);
+  const distRows = distEntries.map(({ dc, dObj, distTotal, sharePct }) => {
     const info = getLeadInfo(dObj);
+    const col = info.status === 'uncounted' ? '#94a3b8' : partyColor(info.party);
     const leadTxt = info.status === 'uncounted'
       ? '<span style="color:var(--ink-2)">尚未開出</span>'
-      : `<span class="party-dot" style="display:inline-block;margin-right:4px;background:${partyColor(info.party)}"></span>${formatTxt(info.lead.name)} (${info.lead.pct}%)`;
+      : `<span class="party-dot" style="display:inline-block;margin-right:4px;background:${col}"></span>${formatTxt(info.lead.name)} (${info.lead.pct}%)`;
+    const barW = Math.max(3, Math.round((sharePct / maxShare) * 100));
     return `
       <tr data-dc="${esc(dc)}" style="cursor:pointer">
-        <td>${esc(dObj.name)}</td>
+        <td><strong>${esc(dObj.name)}</strong><div style="font-size:11px;color:var(--ink-2)">${dObj.sent}/${dObj.total} 所</div></td>
+        <td class="dist-table-share">
+          <strong>${fmtNum(distTotal)} 票</strong>
+          <small>佔全縣市 ${sharePct.toFixed(1)}%</small>
+          <div class="dist-share-bar"><div class="dist-share-fill" style="width:${barW}%;background:${col}"></div></div>
+        </td>
         <td>${leadTxt}</td>
-        <td class="num">${dObj.sent}/${dObj.total}</td>
       </tr>
     `;
   }).join('');
@@ -1815,7 +2003,7 @@ async function openDetailMayorCounty(cc, panMap) {
       <div class="race-head">
         <div>
           <strong>${esc(m.title.replace('候選人得票數', '').trim())}</strong>
-          <div class="race-sub">應選 ${m.seats} 名 · 已送 ${m.sent}/${m.total} 所 (${pctDone}%)</div>
+          <div class="race-sub">應選 ${m.seats} 名 · 有效票 ${fmtNum(countyTotalVotes)} 票 · 已送 ${m.sent}/${m.total} 所 (${pctDone}%)</div>
         </div>
         <div class="race-links">
           <a class="cec-btn" href="https://vote.cec.gov.tw/2026-local/zh-TW/TC/${cc}000000000000.html" target="_blank" rel="noopener">中選會原頁 ↗</a>
@@ -1824,26 +2012,21 @@ async function openDetailMayorCounty(cc, panMap) {
       <div class="vote-list">${renderVoteBarsHtml(m.cands, m.seats, m.sent)}</div>
     </div>
     <div>
-      <div class="section-title"><span>各鄉鎮市區開票概況（點擊查看該區）</span><span>${Object.keys(m.districts || {}).length} 區</span></div>
+      <div class="section-title"><span>各鄉鎮市區市長票數與佔比（點擊細看）</span><span>${distEntries.length} 區</span></div>
       <table class="dist-breakdown-table">
-        <thead><tr><th scope="col">行政區</th><th scope="col">領先候選人</th><th scope="col" style="text-align:right">所數</th></tr></thead>
+        <thead><tr><th scope="col">行政區</th><th scope="col">區市長票數 / 佔比</th><th scope="col">領先候選人</th></tr></thead>
         <tbody id="mayor-dist-tbody">${distRows}</tbody>
       </table>
     </div>
   `;
 
   showDetailShell('第一層級 · 縣市長開票結果', cname, `資料更新：${m.updated || summary.meta.cecUpdated}`, actions, body);
+  $('#btn-back-all-counties').onclick = () => backToAllCountiesMayor();
   $('#jump-councilor').onclick = () => {
     setCountySelection(cc);
     state.councilorGranularity = 'district';
     selectTier('tier1', 'councilor');
     openDetailCouncilorCounty(cc);
-  };
-  $('#jump-towns').onclick = () => {
-    setCountySelection(cc);
-    state.mayorGranularity = 'district';
-    renderSubraceControls();
-    refreshAll();
   };
   document.querySelectorAll('#mayor-dist-tbody tr').forEach(tr => {
     tr.onclick = () => openDetailMayorDistrict(cc, tr.dataset.dc, true);
@@ -1860,26 +2043,49 @@ async function openDetailMayorDistrict(cc, dc, panMap) {
   const cname = countyNameByCode.get(cc) || '';
   if (!dObj) return;
 
+  const countyTotalVotes = getCountyMayorTotalVotes(cc);
+  const distTotalVotes = sumVotes(dObj.cands);
+  const sharePct = countyTotalVotes > 0 ? (distTotalVotes / countyTotalVotes) * 100 : 0;
+
+  const countyCandTotals = new Map((m.cands || []).map(c => [c.no, Number(c.votes || 0)]));
+  const contribByNo = new Map();
+  for (const c of dObj.cands || []) {
+    const ct = countyCandTotals.get(c.no) || 0;
+    if (ct > 0) contribByNo.set(c.no, (Number(c.votes || 0) / ct) * 100);
+  }
+
   const actions = `
     <button type="button" class="btn-gblue" id="jump-county">回${esc(cname)}總計</button>
     <button type="button" class="btn-outline" id="jump-villages">看本區村里長</button>
   `;
   const body = `
+    <div class="dist-stat-banner">
+      <div class="dist-stat-cell">
+        <span>本區市長總票數</span>
+        <strong>${fmtNum(distTotalVotes)} 票</strong>
+        <small>已開 ${dObj.sent}/${dObj.total} 所</small>
+      </div>
+      <div class="dist-stat-cell">
+        <span>佔全${esc(cname)}市長票數</span>
+        <strong>${sharePct.toFixed(2)}%</strong>
+        <small>全縣市共 ${fmtNum(countyTotalVotes)} 票</small>
+      </div>
+    </div>
     <div class="race-card">
       <div class="race-head">
         <div>
-          <strong>${esc(cname)} ${esc(dObj.name)}（縣市長分區得票）</strong>
-          <div class="race-sub">已送 ${dObj.sent}/${dObj.total} 所</div>
+          <strong>${esc(cname)} ${esc(dObj.name)}（市長分區得票）</strong>
+          <div class="race-sub">各候選人本區得票數與對全縣市貢獻佔比</div>
         </div>
         <div class="race-links">
           <a class="cec-btn" href="https://vote.cec.gov.tw/2026-local/zh-TW/TC/${cc}00${dc}0000000.html" target="_blank" rel="noopener">中選會原頁 ↗</a>
         </div>
       </div>
-      <div class="vote-list">${renderVoteBarsHtml(dObj.cands, 1, dObj.sent)}</div>
+      <div class="vote-list">${renderVoteBarsHtml(dObj.cands, 1, dObj.sent, contribByNo)}</div>
     </div>
   `;
   showDetailShell('第一層級 · 縣市長各區得票', `${cname} ${dObj.name}`, `資料更新：${m.updated || summary.meta.cecUpdated}`, actions, body);
-  $('#jump-county').onclick = () => openDetailMayorCounty(cc, true);
+  $('#jump-county').onclick = () => selectMayorCountyWithDrilldown(cc);
   $('#jump-villages').onclick = () => {
     $('#detail').hidden = true;
     $('#app').classList.remove('detail-open');
@@ -2430,7 +2636,14 @@ function wireControls() {
   wireTablistKeyboard($('#subrace-tabs'), btn => selectRace(btn.dataset.race));
 
   $('#county').onchange = () => {
-    setCountySelection($('#county').value, '');
+    const cc = $('#county').value;
+    if (state.tier === 'tier1' && state.race === 'mayor') {
+      if (cc) selectMayorCountyWithDrilldown(cc);
+      else backToAllCountiesMayor();
+      if (state.showStations) renderStationsOverlay();
+      return;
+    }
+    setCountySelection(cc, '');
     refreshAll();
     if (state.showStations) renderStationsOverlay();
     if (state.countyCode) zoomToCounty(state.countyCode);
@@ -2472,6 +2685,10 @@ function wireControls() {
     setCountySelection('', '');
     state.partyFilter = '';
     $('#party-filter').value = '';
+    if (state.tier === 'tier1' && state.race === 'mayor') {
+      state.mayorGranularity = 'county';
+      renderSubraceControls();
+    }
     highlightLayer?.clearLayers();
     map?.setView([23.75, 120.75], 7);
     refreshAll();
