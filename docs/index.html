@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>2026 九合一選舉｜臺灣三層級開票結果 GIS 地圖</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="vendor/leaflet.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <div id="map" role="region" aria-label="2026 九合一選舉開票結果 GIS 地圖"></div>
+
+    <!-- Floating left drawer -->
+    <aside id="sidebar" aria-label="層級切換、開票統計與選區清單">
+      <div class="search-shell">
+        <div class="brand-row">
+          <div class="brand">
+            <span class="g-pin" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22">
+                <path fill="#1A73E8" d="M3 13h4v8H3v-8zm7-8h4v16h-4V5zm7 4h4v12h-4V9z"/>
+              </svg>
+            </span>
+            <div>
+              <h1>2026 臺灣開票 GIS 地圖</h1>
+              <small>TAIWAN ELECTION · 中選會即時開票</small>
+            </div>
+          </div>
+          <button type="button" id="toggle-sidebar" class="icon-btn" title="收合側邊欄" aria-label="收合側邊欄">◀</button>
+        </div>
+
+        <!-- 3-Tier Primary Navigation Tabs -->
+        <div id="tier-tabs" class="tier-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="開票視覺化層級">
+          <button type="button" role="tab" id="tab-tier1" data-tier="tier1" aria-selected="true" focusgroupstart>縣市</button>
+          <button type="button" role="tab" id="tab-tier2" data-tier="tier2" aria-selected="false">鄉鎮市區</button>
+          <button type="button" role="tab" id="tab-tier3" data-tier="tier3" aria-selected="false">村里</button>
+        </div>
+
+        <!-- Contextual Sub-race & Granularity Controls -->
+        <div id="subrace-bar" class="subrace-bar">
+          <div id="subrace-tabs" class="subrace-tabs" role="tablist" focusgroup="tablist nomemory" aria-label="選舉項目">
+            <button type="button" role="tab" id="sub-mayor" data-race="mayor" aria-selected="true" focusgroupstart>縣市長</button>
+            <button type="button" role="tab" id="sub-councilor" data-race="councilor" aria-selected="false">縣市議員</button>
+          </div>
+          <div id="subrace-opts" class="subrace-opts"></div>
+        </div>
+
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="#5F6368" d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
+          </svg>
+          <input id="search" type="search" aria-label="搜尋選區、行政區或候選人" placeholder="搜尋縣市、鄉鎮、村里或候選人" autocomplete="off">
+          <button type="button" id="clear-search" class="clear-btn" hidden aria-label="清除搜尋">✕</button>
+        </div>
+
+        <div class="filters">
+          <div class="filter-grid">
+            <div class="field">
+              <label for="county">縣市</label>
+              <select id="county"><option value="">全臺灣 (22 縣市)</option></select>
+            </div>
+            <div class="field">
+              <label for="district">鄉鎮市區</label>
+              <select id="district"><option value="">全部行政區</option></select>
+            </div>
+          </div>
+          <div class="filter-row">
+            <div class="field grow">
+              <label for="party-filter">領先政黨／狀態</label>
+              <select id="party-filter">
+                <option value="">全部結果</option>
+                <option value="__UNCOUNTED__">尚未開出</option>
+              </select>
+            </div>
+            <button type="button" id="export" class="chip-btn" title="匯出目前層級開票 CSV">匯出 CSV</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="tier-summary" class="tier-summary" aria-live="polite"></div>
+
+      <div class="list-header">
+        <span id="count">資料載入中…</span>
+        <span id="load-progress" class="progress-badge"></span>
+      </div>
+
+      <div id="results" aria-live="polite"></div>
+      <button type="button" id="more" hidden>載入更多項目</button>
+    </aside>
+
+    <button type="button" id="reopen-sidebar" class="fab-reopen" hidden aria-label="展開開票統計面板">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="#1A73E8" d="M3 13h4v8H3v-8zm7-8h4v16h-4V5zm7 4h4v12h-4V9z"/></svg>
+      <span>開票面板</span>
+    </button>
+
+    <!-- Floating top-right toolbar -->
+    <div class="map-topbar">
+      <div class="stat-pill" id="stat-pill">
+        <span class="status-dot"></span>
+        <span id="cec-updated">載入中…</span>
+        <span class="sep">·</span>
+        <span id="progress-stat">—</span>
+        <span class="sep">·</span>
+        <span id="layer-badge">國土測繪 灰階 · 縣市界</span>
+      </div>
+      <div class="top-actions">
+        <button type="button" id="reset" class="pill-action" title="回到全臺灣視野">全臺視野</button>
+        <button type="button" id="refresh-now" class="pill-action" title="立即向伺服器重載最新開票資料">↻ 更新</button>
+        <button type="button" id="auto-refresh" class="pill-action" aria-pressed="false" title="每 60 秒自動重載最新開票資料"><span class="auto-dot" aria-hidden="true"></span><span>自動同步</span></button>
+        <button type="button" id="toggle-stations" class="pill-action" aria-pressed="false" title="切換顯示全臺 18,248 所投開票所圖層">投開票所</button>
+        <a class="pill-action primary-outline" href="https://vote.cec.gov.tw/2026-local/zh-TW/indexM.html" target="_blank" rel="noopener">中選會開票 ↗</a>
+        <a class="pill-action" href="https://info.cec.gov.tw/vote2026/" target="_blank" rel="noopener">選舉專區 ↗</a>
+      </div>
+    </div>
+
+    <!-- Bottom-left Google Maps style Layers switcher & info -->
+    <div class="bottom-left-dock">
+      <div class="layers-wrap">
+        <button type="button" id="layers-btn" class="layers-tile-btn" aria-expanded="false">
+          <div class="layers-thumb mode-gray" id="layers-thumb"></div>
+          <span>圖層</span>
+        </button>
+        <div id="layers-menu" class="layers-menu" hidden role="dialog" aria-label="選擇地圖底圖樣式與行政區邊界">
+          <div class="layers-title">地圖底圖樣式</div>
+          <div id="layers-grid" class="layers-grid"></div>
+          <div class="layers-divider"></div>
+          <div class="layers-title">行政區邊界圖層（可複選）</div>
+          <div id="overlays-list" class="overlays-list"></div>
+        </div>
+      </div>
+
+      <details class="info-popover">
+        <summary>資料說明</summary>
+        <div class="info-body">
+          <p id="coverage">資料載入中…</p>
+          <p><strong>開票來源：</strong>同步自 <a href="https://vote.cec.gov.tw/2026-local/zh-TW/indexM.html" target="_blank" rel="noopener">中選會 115 年地方公職人員選舉計票查詢網站</a>（涵蓋縣市長、縣市議員、鄉鎮市區長、鄉鎮市區民代表與村里長），並整合 <a href="https://bulletin.cec.gov.tw/" target="_blank" rel="noopener">115 年選舉公報 PDF</a> 及 18,248 所投開票所定位。</p>
+          <p><strong>行政區圖資：</strong>採用 <a href="https://github.com/g0v/twgeojson" target="_blank" rel="noopener">taiwan-atlas</a> 縣市（22）、鄉鎮市區（368）與村里（7,701 面量＋106 新設村里點位）邊界，搭配內政部國土測繪中心 WMTS 底圖。</p>
+          <p class="warn-note">開票結果以中央選舉委員會正式公告為準；可執行 <code>python scripts/fetch-cec-2026-results.py</code> 隨時更新最新得票快照。</p>
+        </div>
+      </details>
+    </div>
+
+    <!-- Bottom-right GIS Map Legend -->
+    <aside id="map-legend" class="map-legend" aria-label="地圖圖例">
+      <div class="legend-head">
+        <strong id="legend-title">圖例｜政黨領先色標</strong>
+        <button type="button" id="legend-toggle" class="legend-toggle" aria-expanded="true" aria-label="收合圖例">▾</button>
+      </div>
+      <div id="legend-body" class="legend-body"></div>
+    </aside>
+
+    <!-- Floating right Place & Election Results Detail Sheet -->
+    <section id="detail" hidden aria-label="選區開票詳情與投開票所資訊"></section>
+  </div>
+
+  <script src="vendor/leaflet.js"></script>
+  <script src="vendor/topojson-client.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

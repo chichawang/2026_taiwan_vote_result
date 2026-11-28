@@ -1,0 +1,17 @@
+# Large raw / intermediate data archives & legacy single-file build artifacts
+2026-election-map-local.html
+election-map/
+offline/
+offline-assets/
+research/
+投開票所經緯度.csv
+待核對投開票所.csv
+build-local.cjs
+build-offline.cjs
+*.tar.gz
+*.zip
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,56 @@
+name: Sync 2026 CEC Election Results
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_write:
+        description: 'Force rewrite result files even if vote counts are unchanged'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-cec-results
+  cancel-in-progress: false
+
+jobs:
+  sync-results:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install --quiet aiohttp lxml
+
+      - name: Fetch latest 2026 CEC vote results
+        run: |
+          if [ "${{ inputs.force_write }}" = "true" ]; then
+            python scripts/fetch-cec-2026-results.py
+          else
+            python scripts/fetch-cec-2026-results.py --skip-if-unchanged
+          fi
+
+      - name: Commit and push updated results
+        run: |
+          if [ -z "$(git status --porcelain docs/data/results/)" ]; then
+            echo "No changes in docs/data/results/."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          CEC_TIME=$(python -c 'import json, re, pathlib; t=pathlib.Path("docs/data/results/summary.js").read_text(encoding="utf-8"); m=re.search(r"\"cecUpdated\":\"([^\"]*)\"", t); print(m.group(1) if m else "latest")')
+          git add docs/data/results/
+          git commit -m "chore(data): sync 2026 CEC results (${CEC_TIME})"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push
