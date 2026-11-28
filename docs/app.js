@@ -197,6 +197,7 @@ const activeOverlays = new Map();
 let listItems = [];
 let shownCount = 0;
 let renderGeneration = 0;
+let lastTier3Key = '';
 let autoRefreshTimer = null;
 let isRefreshing = false;
 let lastRefreshAt = 0;
@@ -432,14 +433,14 @@ function initMap() {
   const bPane = map.createPane('boundaryPane');
   bPane.style.zIndex = 350;
   bPane.style.pointerEvents = 'none';
-  const mkPane = map.createPane('markerPane');
-  mkPane.style.zIndex = 450;
   const hlPane = map.createPane('highlightPane');
   hlPane.style.zIndex = 480;
   hlPane.style.pointerEvents = 'none';
 
-  choroplethRenderer = L.canvas({ pane: 'choroplethPane', padding: 0.5 });
-  markerRenderer = L.canvas({ pane: 'markerPane', padding: 0.5 });
+  // Use a single shared L.Canvas renderer so markers never sit in an upper full-viewport <canvas> blocking polygon clicks
+  const sharedCanvas = L.canvas({ pane: 'choroplethPane', padding: 0.5 });
+  choroplethRenderer = sharedCanvas;
+  markerRenderer = sharedCanvas;
 
   L.control.zoom({ position: 'bottomright' }).addTo(map);
   setBasemap('nlsc-gray');
@@ -467,6 +468,20 @@ function initMap() {
   };
   map.on('zoomend', onMapMove);
   map.on('moveend', onMapMove);
+}
+
+function bringGroupToFront(group) {
+  if (!group) return;
+  group.eachLayer(l => {
+    if (typeof l.eachLayer === 'function') bringGroupToFront(l);
+    else if (typeof l.bringToFront === 'function') l.bringToFront();
+  });
+}
+
+function enforceCanvasDrawOrder() {
+  bringGroupToFront(villageOverlayLayer);
+  bringGroupToFront(villageDotsLayer);
+  bringGroupToFront(stationLayer);
 }
 
 function updateLayerBadge() {
@@ -766,6 +781,7 @@ async function refreshAll() {
   const gen = ++renderGeneration;
   if (!summary || !geoCounties || !geoTowns) return;
 
+  lastTier3Key = '';
   highlightLayer?.clearLayers();
   villageOverlayLayer?.clearLayers();
   if (state.tier !== 'tier3') villageDotsLayer?.clearLayers();
@@ -1125,7 +1141,7 @@ async function refreshAll() {
     renderSummaryStrip(sentSum, totalSum, summaryCounts, '領先村里');
     populatePartyFilter(partiesPresent);
     updateLegend(partiesPresent, {});
-    await renderTier3Map(gen);
+    await renderTier3Map(gen, true);
   }
 
   if (gen !== renderGeneration) return;
@@ -1262,6 +1278,7 @@ function renderTier1MayorMap(gen) {
       }
     }).addTo(choroplethLayer);
   }
+  enforceCanvasDrawOrder();
 }
 
 async function renderTier1CouncilorMap(gen) {
@@ -1297,6 +1314,7 @@ async function renderTier1CouncilorMap(gen) {
         });
       }
     }).addTo(choroplethLayer);
+    enforceCanvasDrawOrder();
     return;
   }
 
@@ -1350,6 +1368,7 @@ async function renderTier1CouncilorMap(gen) {
           layer.on('click', () => openDetailCouncilorArea(cc, ar, false));
         }
       }).addTo(choroplethLayer);
+      enforceCanvasDrawOrder();
       return;
     }
   }
@@ -1384,6 +1403,7 @@ async function renderTier1CouncilorMap(gen) {
       });
     }
   }).addTo(choroplethLayer);
+  enforceCanvasDrawOrder();
 }
 
 function pFilterValue() {
@@ -1449,6 +1469,7 @@ function renderTier2TownMayorMap(gen) {
       layer.on('click', () => openDetailTownMayor(tc, false));
     }
   }).addTo(choroplethLayer);
+  enforceCanvasDrawOrder();
 }
 
 async function renderTier2TownRepMap(gen) {
@@ -1501,6 +1522,7 @@ async function renderTier2TownRepMap(gen) {
       await overlayTownRepVillages(state.countyCode, state.deptCode, gen);
     }
   }
+  enforceCanvasDrawOrder();
 }
 
 async function overlayTownRepVillages(cc, dc, gen) {
@@ -1542,9 +1564,10 @@ async function overlayTownRepVillages(cc, dc, gen) {
       layer.on('click', () => openDetailTownRep(tc, false));
     }
   }).addTo(villageOverlayLayer);
+  enforceCanvasDrawOrder();
 }
 
-async function renderTier3Map(gen) {
+async function renderTier3Map(gen, force = false) {
   if (gen === undefined) gen = renderGeneration;
   await ensureTier3Overview();
   if (gen !== renderGeneration || state.tier !== 'tier3') return;
@@ -1553,6 +1576,10 @@ async function renderTier3Map(gen) {
   const usePolygons = Boolean(state.countyCode) || zoom >= 11;
 
   if (!usePolygons) {
+    const dotsKey = `dots|${state.partyFilter}|${zoom >= 9 ? 'z9' : 'z7'}|${summary?.meta?.dataHash || ''}`;
+    if (!force && dotsKey === lastTier3Key) return;
+    lastTier3Key = dotsKey;
+
     choroplethLayer.clearLayers();
     villageOverlayLayer.clearLayers();
     villageDotsLayer.clearLayers();
@@ -1579,6 +1606,7 @@ async function renderTier3Map(gen) {
       cm.on('click', () => openDetailVillage(vc.slice(0, 5), vc.slice(5), false));
       cm.addTo(villageDotsLayer);
     }
+    enforceCanvasDrawOrder();
     return;
   }
 
@@ -1594,10 +1622,14 @@ async function renderTier3Map(gen) {
     if (targetCounties.length > 6) targetCounties = targetCounties.slice(0, 6);
   }
 
+  const polyKey = `poly|${state.countyCode}|${state.deptCode}|${state.partyFilter}|${targetCounties.join(',')}|${summary?.meta?.dataHash || ''}`;
+  if (!force && polyKey === lastTier3Key) return;
+
   const loaded = await Promise.all(
     targetCounties.map(cc => Promise.all([getCountyVillagesGeo(cc), getCountyVillagesRes(cc)]).then(([g, r]) => ({ cc, g, r })))
   );
   if (gen !== renderGeneration || state.tier !== 'tier3') return;
+  lastTier3Key = polyKey;
 
   choroplethLayer.clearLayers();
   villageDotsLayer.clearLayers();
@@ -1638,7 +1670,7 @@ async function renderTier3Map(gen) {
           `<strong>${esc(f.properties.COUNTYNAME)} ${esc(f.properties.TOWNNAME)} ${esc(f.properties.VILLNAME)}</strong><br>${esc(leadText)}<br><small>進度：${vd?.sent ?? 0}/${vd?.total ?? 0} 所</small>`,
           { sticky: true, direction: 'top' }
         );
-        layer.on('click', () => openDetailVillage(cc, dl, false));
+        layer.on('click', () => openDetailVillage(cc, dl, false, f.properties));
       }
     }).addTo(choroplethLayer);
 
@@ -1668,6 +1700,7 @@ async function renderTier3Map(gen) {
       cm.addTo(villageDotsLayer);
     }
   }
+  enforceCanvasDrawOrder();
 }
 
 // ---------- Detail Drawer Renderers ----------
@@ -1848,8 +1881,12 @@ async function openDetailMayorDistrict(cc, dc, panMap) {
   showDetailShell('第一層級 · 縣市長各區得票', `${cname} ${dObj.name}`, `資料更新：${m.updated || summary.meta.cecUpdated}`, actions, body);
   $('#jump-county').onclick = () => openDetailMayorCounty(cc, true);
   $('#jump-villages').onclick = () => {
+    $('#detail').hidden = true;
+    $('#app').classList.remove('detail-open');
+    state.activeDetail = null;
     setCountySelection(cc, dc);
     selectTier('tier3', 'village');
+    zoomToTown(cc + dc);
   };
 }
 
@@ -1996,8 +2033,12 @@ async function openDetailTownMayor(tc, panMap) {
     };
   }
   $('#jump-vil').onclick = () => {
+    $('#detail').hidden = true;
+    $('#app').classList.remove('detail-open');
+    state.activeDetail = null;
     setCountySelection(cc, dc);
     selectTier('tier3', 'village');
+    zoomToTown(cc + dc);
   };
 }
 
@@ -2040,12 +2081,16 @@ async function openDetailTownRep(tc, panMap) {
     zoomToTown(tc);
   };
   $('#btn-jump-vil').onclick = () => {
+    $('#detail').hidden = true;
+    $('#app').classList.remove('detail-open');
+    state.activeDetail = null;
     setCountySelection(cc, dc);
     selectTier('tier3', 'village');
+    zoomToTown(cc + dc);
   };
 }
 
-async function openDetailVillage(cc, dl, panMap) {
+async function openDetailVillage(cc, dl, panMap, fallbackProps = null) {
   state.activeDetail = { type: 'village', cc, dl };
   const fullVc = cc + dl;
   syncActiveListItem(`tv:${fullVc}`);
@@ -2057,8 +2102,36 @@ async function openDetailVillage(cc, dl, panMap) {
     getCountyVillagesRes(cc),
     getCountyStations(cc).catch(() => [])
   ]);
-  const vd = vRes.villages[dl];
-  if (!vd) return;
+  let resolvedDl = dl;
+  let vd = vRes.villages[dl];
+  if (!vd && fallbackProps?.TOWNNAME && fallbackProps?.VILLNAME) {
+    const tNorm = fallbackProps.TOWNNAME.replaceAll('台', '臺');
+    const vNorm = fallbackProps.VILLNAME.replaceAll('台', '臺');
+    for (const [k, candVd] of Object.entries(vRes.villages)) {
+      if (candVd.distName?.replaceAll('台', '臺') === tNorm && candVd.name?.replaceAll('台', '臺') === vNorm) {
+        resolvedDl = k;
+        vd = candVd;
+        break;
+      }
+    }
+  }
+  if (!vd) {
+    const label = fallbackProps
+      ? `${fallbackProps.COUNTYNAME || cname} ${fallbackProps.TOWNNAME || ''} ${fallbackProps.VILLNAME || dl}`
+      : `${cname} (${dl})`;
+    showDetailShell(
+      '第三層級 · 村里邊界異動',
+      label,
+      `邊界代碼 ${fullVc}`,
+      `<button type="button" class="btn-gblue" id="btn-vil-county-fallback">查看${esc(cname)}村里清單</button>`,
+      `<div class="warn-note">此處為 2021 年圖資邊界（代碼 <code>${esc(fullVc)}</code>），2026 年中選會資料中已合併或改編為新村里代碼，請由左側清單或鄰近新設村里圓點查看最新開票結果。</div>`
+    );
+    $('#btn-vil-county-fallback').onclick = () => {
+      setCountySelection(cc);
+      selectTier('tier3', 'village');
+    };
+    return;
+  }
 
   const dc = vd.deptCode;
   const lc = vd.liCode;
@@ -2100,6 +2173,7 @@ async function openDetailVillage(cc, dl, panMap) {
   $('#btn-vil-town').onclick = () => {
     setCountySelection(cc, dc);
     selectTier('tier2');
+    openDetailTownMayor(cc + dc, true);
   };
   $('#btn-vil-county').onclick = () => {
     setCountySelection(cc);
@@ -2324,6 +2398,7 @@ async function renderStationsOverlay() {
     }
     marker.addTo(stationLayer);
   }
+  enforceCanvasDrawOrder();
 }
 
 // ---------- Controls & Export ----------
