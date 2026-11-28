@@ -333,7 +333,8 @@ function getMultiAreaSeatSummary(areas) {
     seatsTotal += ar.seats || 0;
     const tv = sumVotes(ar.cands);
     if ((ar.sent || 0) === 0 && tv === 0) continue;
-    const top = sortCands(ar.cands).slice(0, ar.seats || 1);
+    const electedList = (ar.cands || []).filter(c => c.elected);
+    const top = electedList.length ? electedList : sortCands(ar.cands).slice(0, ar.seats || 1);
     for (const c of top) {
       const p = normParty(c.party);
       seatCounts.set(p, (seatCounts.get(p) || 0) + 1);
@@ -1877,15 +1878,16 @@ function renderVoteBarsHtml(cands, seats, sent, contribByNo = null) {
   const tv = sumVotes(ranked);
   const maxVotes = Math.max(1, ranked[0]?.votes || 1);
   const hasAny = sent > 0 || tv > 0;
+  const hasElected = ranked.some(c => c.elected);
 
   return ranked.map((c, idx) => {
     const p = normParty(c.party);
     const col = partyColor(p);
     const barW = hasAny ? Math.max(2, Math.round((c.votes / maxVotes) * 100)) : 0;
-    const isTop = hasAny && idx < seats;
+    const isTop = hasAny && (hasElected ? Boolean(c.elected) : idx < seats);
     const badge = c.elected
       ? '<span class="elected-badge">當選</span>'
-      : (isTop ? `<span class="leading-badge">${seats === 1 ? '領先' : '領先入榜'}</span>` : '');
+      : (!hasElected && isTop ? `<span class="leading-badge">${seats === 1 ? '領先' : '領先入榜'}</span>` : '');
     const contribPct = contribByNo?.get(c.no);
     const contribHtml = contribPct !== undefined && hasAny
       ? `<div class="cand-contrib">貢獻該候選人全縣市 ${contribPct.toFixed(1)}%</div>`
@@ -2700,8 +2702,8 @@ function wireControls() {
     renderStationsOverlay();
   };
 
-  $('#refresh-now').onclick = () => refreshLiveResults(false);
-  $('#auto-refresh').onclick = () => setAutoRefresh(!state.autoRefresh);
+  if ($('#refresh-now')) $('#refresh-now').onclick = () => refreshLiveResults(false);
+  if ($('#auto-refresh')) $('#auto-refresh').onclick = () => setAutoRefresh(!state.autoRefresh);
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && state.autoRefresh && Date.now() - lastRefreshAt >= 55000) {
@@ -2876,9 +2878,6 @@ async function boot() {
     updateSummaryTimestamps();
 
     await refreshAll();
-    if (location.protocol !== 'file:') {
-      setAutoRefresh(true);
-    }
   } catch (err) {
     console.error(err);
     $('#count').textContent = '資料載入失敗';

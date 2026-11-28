@@ -53,9 +53,9 @@ python scripts/build-geo-assets.py
   - `OpenStreetMap`
 - **行政區邊界圖層（可複選疊加）**：支援內政部國土測繪中心 `縣市界`（`CITY`，預設開啟）、`鄉鎮區界`（`TOWN`）、`村里界`（`Village`）透明圖層，於左下角「圖層」內自由切換。
 
-## 上傳至 GitHub 並啟用 GitHub Pages 自動同步
+## 上傳至 GitHub 與靜態 GitHub Pages 部署
 
-本專案已內建 [`.github/workflows/sync-cec-results.yml`](.github/workflows/sync-cec-results.yml)，推送至 GitHub 後即可**每 5 分鐘自動向中選會抓取最新開票資料並更新網站**，網頁端於線上的 `http/https` 環境預設每 60 秒自動重載（無需手動 F5），亦可按右上角「`↻ 更新`」手動檢查：
+本專案已收錄 2026 九合一選舉 **100% 完成開票的最終快照**（含正式當選註記 `◎`），因此 [`.github/workflows/sync-cec-results.yml`](.github/workflows/sync-cec-results.yml) 已停止定時自動抓取中選會，僅於推送 `docs/` 變更時自動部署 GitHub Pages：
 
 1. 將此專案推送至 GitHub Repository：
    ```bash

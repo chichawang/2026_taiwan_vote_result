@@ -8,6 +8,7 @@ import datetime
 import hashlib
 import html as html_lib
 import json
+import random
 import re
 import time
 from pathlib import Path
@@ -23,8 +24,8 @@ VIL_RES_DIR = RES_DIR / "villages"
 CEC_BASE = "https://vote.cec.gov.tw/2026-local/"
 TREE_URL = CEC_BASE + "assets/def/tree-compiled.2026-local.min.json"
 
-CONCURRENCY = 20
-MAX_RETRIES = 4
+CONCURRENCY = 12
+MAX_RETRIES = 6
 
 
 def write_vote_js(path: Path, key: str, payload) -> None:
@@ -339,40 +340,97 @@ async def fetch_one(session: aiohttp.ClientSession, sem: asyncio.Semaphore, job:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                     if resp.status == 200:
                         txt = await resp.text(encoding="utf-8", errors="replace")
-                        return job, txt, None
-                    last_err = f"HTTP {resp.status}"
-                    if resp.status == 404:
-                        break
+                        if "vote-table-content" in txt:
+                            return job, txt, None
+                        last_err = "no vote-table-content (throttled or missing)"
+                    else:
+                        last_err = f"HTTP {resp.status}"
+                        if resp.status == 404:
+                            break
         except Exception as exc:
             last_err = str(exc)
-        await asyncio.sleep(0.4 * (2 ** attempt))
+        await asyncio.sleep(0.5 * (2 ** min(attempt, 4)) + random.uniform(0.05, 0.45))
     return job, None, last_err
 
 
+async def fetch_batch(session: aiohttp.ClientSession, jobs: list[dict], concurrency: int, label: str, pace_s: float = 0.0) -> tuple[list[tuple[dict, dict]], list[tuple[dict, str]]]:
+    sem = asyncio.Semaphore(concurrency)
+    parsed_ok = []
+    failed = []
+    t0 = time.time()
+
+    async def paced_fetch(j):
+        if pace_s > 0:
+            await asyncio.sleep(random.uniform(0, pace_s))
+        return await fetch_one(session, sem, j)
+
+    tasks = [asyncio.create_task(paced_fetch(j)) for j in jobs]
+    done_cnt = 0
+    for coro in asyncio.as_completed(tasks):
+        job, html_txt, err = await coro
+        done_cnt += 1
+        if html_txt is not None:
+            try:
+                parsed = parse_vote_html(html_txt)
+                if not parsed["cands"]:
+                    failed.append((job, "parsed 0 cands"))
+                else:
+                    parsed_ok.append((job, parsed))
+            except Exception as p_err:
+                failed.append((job, f"parse error: {p_err}"))
+        else:
+            failed.append((job, err or "unknown"))
+        if done_cnt % 1000 == 0 or done_cnt == len(jobs):
+            print(f"[{label}] Progress: {done_cnt}/{len(jobs)} ({time.time()-t0:.1f}s), retry_queue={len(failed)}")
+    return parsed_ok, failed
+
+
 async def fetch_all(jobs: list[dict]) -> tuple[list[tuple[dict, dict]], list[tuple[dict, str]]]:
-    sem = asyncio.Semaphore(CONCURRENCY)
     connector = aiohttp.TCPConnector(limit=CONCURRENCY, ssl=False)
     headers = {"User-Agent": "Mozilla/5.0"}
     parsed_ok = []
-    errors = []
-    t0 = time.time()
+    failed = []
     async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-        tasks = [asyncio.create_task(fetch_one(session, sem, j)) for j in jobs]
-        done_cnt = 0
-        for coro in asyncio.as_completed(tasks):
-            job, html_txt, err = await coro
-            done_cnt += 1
-            if html_txt is not None:
-                try:
-                    parsed = parse_vote_html(html_txt)
-                    parsed_ok.append((job, parsed))
-                except Exception as p_err:
-                    errors.append((job, f"parse error: {p_err}"))
-            else:
-                errors.append((job, err or "unknown"))
-            if done_cnt % 1500 == 0 or done_cnt == len(jobs):
-                print(f"Progress: {done_cnt}/{len(jobs)} ({time.time()-t0:.1f}s), errors={len(errors)}")
-    return parsed_ok, errors
+        if len(jobs) <= 150:
+            sem = asyncio.Semaphore(1)
+            for idx, j in enumerate(jobs, 1):
+                job, html_txt, err = await fetch_one(session, sem, j)
+                if html_txt is not None:
+                    try:
+                        parsed = parse_vote_html(html_txt)
+                        if parsed["cands"]:
+                            parsed_ok.append((job, parsed))
+                        else:
+                            failed.append((job, "parsed 0 cands"))
+                    except Exception as p_err:
+                        failed.append((job, f"parse error: {p_err}"))
+                else:
+                    failed.append((job, err or "unknown"))
+                if idx % 20 == 0 or idx == len(jobs):
+                    print(f"[gentle-seq] Progress: {idx}/{len(jobs)}, errors={len(failed)}")
+                await asyncio.sleep(0.22)
+            return parsed_ok, failed
+
+        # Chunk into <=3500 requests with 15s cooldown to stay below CEC WAF sliding-window limit
+        chunk_size = 3500
+        for i in range(0, len(jobs), chunk_size):
+            chunk = jobs[i : i + chunk_size]
+            ok, bad = await fetch_batch(session, chunk, CONCURRENCY, f"pass1-{i//chunk_size+1}")
+            parsed_ok.extend(ok)
+            failed.extend(bad)
+            if i + chunk_size < len(jobs):
+                print("Cooling down 15s between chunks...")
+                await asyncio.sleep(15)
+        for attempt_pass, (wait_s, conc, pace) in enumerate([(20, 4, 0.12), (25, 2, 0.25)], start=2):
+            if not failed:
+                break
+            print(f"Cooling down {wait_s}s before pass{attempt_pass} retry for {len(failed)} items...")
+            await asyncio.sleep(wait_s)
+            retry_jobs = [j for j, _ in failed]
+            ok_r, still_bad = await fetch_batch(session, retry_jobs, conc, f"pass{attempt_pass}", pace_s=pace)
+            parsed_ok.extend(ok_r)
+            failed = still_bad
+    return parsed_ok, failed
 
 
 def leading_cand(cands: list[dict]) -> dict | None:
@@ -391,6 +449,11 @@ def main() -> None:
         action="store_true",
         help="Skip writing docs/data/results/* if vote dataHash matches existing summary.js.",
     )
+    parser.add_argument(
+        "--patch-missing",
+        action="store_true",
+        help="Only fetch jobs missing from existing docs/data/results/* and merge them in.",
+    )
     args = parser.parse_args()
 
     print("Fetching CEC tree JSON...")
@@ -399,26 +462,55 @@ def main() -> None:
         tree = json.loads(r.read().decode("utf-8"))
 
     jobs, county_meta = build_jobs(tree)
+
+    mayor = {}
+    councilor = {cc: [] for cc in county_meta}
+    town_mayor = {}
+    town_rep = {}
+    villages_by_county: dict[str, dict] = {cc: {} for cc in county_meta}
+
+    summary_path = RES_DIR / "summary.js"
+    if args.patch_missing and summary_path.exists():
+        old_sum = json.loads(re.match(r'^window\.__VOTE_LOAD__\("res:summary",(.*)\);?\s*$', summary_path.read_text(encoding="utf-8"), re.S).group(1))
+        mayor = old_sum.get("mayor", {})
+        councilor = old_sum.get("councilor", councilor)
+        town_mayor = old_sum.get("townMayor", {})
+        town_rep = old_sum.get("townRep", {})
+        for cc in county_meta:
+            vp = VIL_RES_DIR / f"{cc}.js"
+            if vp.exists():
+                vd = json.loads(re.match(r'^window\.__VOTE_LOAD__\("[^"]+",(.*)\);?\s*$', vp.read_text(encoding="utf-8"), re.S).group(1))
+                villages_by_county[cc] = vd.get("villages", {})
+
+        def is_job_missing(j: dict) -> bool:
+            k, cc = j["kind"], j["cc"]
+            if k == "TC_c":
+                return not mayor.get(cc, {}).get("cands")
+            if k == "TC_d":
+                return not mayor.get(cc, {}).get("districts", {}).get(j["dc"], {}).get("cands")
+            if k == "T_c":
+                return not any(a["prefix"] == j["prefix"] and a["y"] == j["y"] and a.get("cands") for a in councilor.get(cc, []))
+            if k == "TD":
+                return not town_mayor.get(cc + j["dc"], {}).get("cands")
+            if k == "T_r":
+                return not any(a["prefix"] == j["prefix"] and a["y"] == j["y"] and a.get("cands") for a in town_rep.get(cc + j["dc"], []))
+            if k == "TV":
+                return not villages_by_county.get(cc, {}).get(j["dc"] + j["vc"], {}).get("cands")
+            return True
+
+        jobs = [j for j in jobs if is_job_missing(j)]
+        print(f"Patch mode: {len(jobs)} missing jobs to fetch.")
+
     kind_counts = {}
     for j in jobs:
         kind_counts[j["kind"]] = kind_counts.get(j["kind"], 0) + 1
     print("Planned jobs:", kind_counts, "TOTAL:", len(jobs))
 
-    parsed_ok, errors = asyncio.run(fetch_all(jobs))
+    parsed_ok, errors = asyncio.run(fetch_all(jobs)) if jobs else ([], [])
     if errors:
         print(f"WARNING: {len(errors)} errors encountered. First 10:")
         for j, e in errors[:10]:
             print(" ", j["kind"], j["url"], e)
-
-    mayor = {}
-    councilor = {}
-    town_mayor = {}
-    town_rep = {}
-    villages_by_county: dict[str, dict] = {}
-
-    for cc in county_meta:
-        councilor[cc] = []
-        villages_by_county[cc] = {}
 
     latest_updated = ""
     for job, res in parsed_ok:
@@ -592,6 +684,8 @@ def main() -> None:
 
     tw_tz = datetime.timezone(datetime.timedelta(hours=8))
     now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    if not latest_updated:
+        latest_updated = "最終計票結果 (100%)"
     summary_payload = {
         "meta": {
             "fetchedAt": now_str,
@@ -618,6 +712,15 @@ def main() -> None:
         },
     )
 
+    # Completeness summary
+    m_sent = sum(v["sent"] for v in mayor.values())
+    m_tot = sum(v["total"] for v in mayor.values())
+    m_unfin = [cc for cc, v in mayor.items() if v["sent"] < v["total"]]
+    c_unfin = [f"{cc}:{a['y']}" for cc, arr in councilor.items() for a in arr if a["sent"] < a["total"]]
+    tm_unfin = [tc for tc, v in town_mayor.items() if v["sent"] < v["total"]]
+    tr_unfin = [f"{tc}:{a['y']}" for tc, arr in town_rep.items() for a in arr if a["sent"] < a["total"]]
+    tv_unfin = [f"{cc}{dl}" for cc, vm in villages_by_county.items() for dl, v in vm.items() if v["sent"] < v["total"]]
+    print(f"Completeness: mayor={m_sent}/{m_tot} unfin={m_unfin}, councilor_unfin={len(c_unfin)}, tm_unfin={len(tm_unfin)}, tr_unfin={len(tr_unfin)}, tv_unfin={len(tv_unfin)}")
     print(
         f"Done! summary.js + villages-overview.js + {len(villages_by_county)} county village files written. "
         f"CEC updated={latest_updated}, dataHash={data_hash}, errors={len(errors)}"
