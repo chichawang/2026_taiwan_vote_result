@@ -2511,13 +2511,14 @@ async function refreshLiveResults(isAuto = false) {
       updateSummaryTimestamps();
       await refreshAll();
       await reopenActiveDetail();
-      if (!isAuto) {
-        $('#load-progress').textContent = changed
-          ? `已同步最新 (${summary.meta.cecUpdated || '完成'})`
-          : `已是最新 (${summary.meta.cecUpdated || '無異動'})`;
-      }
+      const hhmm = new Date().toTimeString().slice(0, 5);
+      $('#load-progress').textContent = changed
+        ? `已同步 ${summary.meta.cecUpdated || ''} (${hhmm})`
+        : `已是最新 (${hhmm} 檢查)`;
     } else {
       updateSummaryTimestamps();
+      const hhmm = new Date().toTimeString().slice(0, 5);
+      $('#load-progress').textContent = `資料更新 ${summary.meta.cecUpdated || ''} (${hhmm} 檢查)`;
     }
   } catch (err) {
     console.warn('Refresh failed:', err);

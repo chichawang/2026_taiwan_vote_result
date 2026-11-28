@@ -23,7 +23,7 @@ VIL_RES_DIR = RES_DIR / "villages"
 CEC_BASE = "https://vote.cec.gov.tw/2026-local/"
 TREE_URL = CEC_BASE + "assets/def/tree-compiled.2026-local.min.json"
 
-CONCURRENCY = 36
+CONCURRENCY = 20
 MAX_RETRIES = 4
 
 

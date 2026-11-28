@@ -10,20 +10,33 @@ on:
         required: false
         default: false
         type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - '.github/workflows/sync-cec-results.yml'
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
-  group: sync-cec-results
+  group: pages-sync-deploy
   cancel-in-progress: false
 
 jobs:
-  sync-results:
+  sync:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -42,15 +55,43 @@ jobs:
           fi
 
       - name: Commit and push updated results
+        id: commit
         run: |
           if [ -z "$(git status --porcelain docs/data/results/)" ]; then
             echo "No changes in docs/data/results/."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          CEC_TIME=$(python -c 'import json, re, pathlib; t=pathlib.Path("docs/data/results/summary.js").read_text(encoding="utf-8"); m=re.search(r"\"cecUpdated\":\"([^\"]*)\"", t); print(m.group(1) if m else "latest")')
+          CEC_TIME=$(python -c 'import re, pathlib; t=pathlib.Path("docs/data/results/summary.js").read_text(encoding="utf-8"); m=re.search(r"\"cecUpdated\":\"([^\"]*)\"", t); print(m.group(1) if m else "latest")')
           git add docs/data/results/
           git commit -m "chore(data): sync 2026 CEC results (${CEC_TIME})"
-          git pull --rebase origin "${GITHUB_REF_NAME}"
-          git push
+          git pull --rebase origin main
+          git push origin main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: sync
+    if: always() && (github.event_name == 'push' || (needs.sync.result == 'success' && (needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch')))
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
